@@ -69,6 +69,8 @@ pub struct HarEntry {
     /// Monotonic timestamp (seconds) from `Network.loadingFinished`; used to
     /// compute the `receive` timing phase.
     pub loading_finished_timestamp: Option<f64>,
+    /// Response body content, retrieved via `Network.getResponseBody`.
+    pub response_body: Option<String>,
 }
 
 pub struct RouteEntry {
@@ -135,6 +137,8 @@ pub struct DaemonState {
     pub pending_confirmation: Option<PendingConfirmation>,
     pub har_recording: bool,
     pub har_entries: Vec<HarEntry>,
+    /// Request IDs that need response body retrieval (collected during recording).
+    pub har_pending_bodies: Vec<String>,
     pub confirm_actions: Option<ConfirmActions>,
     pub inspect_server: Option<InspectServer>,
     pub routes: Arc<RwLock<Vec<RouteEntry>>>,
@@ -182,6 +186,7 @@ impl DaemonState {
             pending_confirmation: None,
             har_recording: false,
             har_entries: Vec::new(),
+            har_pending_bodies: Vec::new(),
             confirm_actions: ConfirmActions::from_env(),
             inspect_server: None,
             routes: Arc::new(RwLock::new(Vec::new())),
@@ -492,6 +497,7 @@ impl DaemonState {
                                         response_body_size: -1,
                                         cdp_timing: None,
                                         loading_finished_timestamp: None,
+                                        response_body: None,
                                     });
                                 }
                                 if self.request_tracking {
@@ -590,6 +596,11 @@ impl DaemonState {
                                 }
                                 if let Some(len) = encoded_data_length {
                                     entry.response_body_size = len;
+                                }
+                                // Track this request ID for response body retrieval
+                                let req_id = request_id.to_string();
+                                if !self.har_pending_bodies.contains(&req_id) {
+                                    self.har_pending_bodies.push(req_id);
                                 }
                             }
                         }
@@ -4734,6 +4745,35 @@ async fn handle_har_stop(cmd: &Value, state: &mut DaemonState) -> Result<Value, 
 
     state.har_recording = false;
 
+    // Retrieve response bodies for all entries that need them
+    for entry in &mut state.har_entries {
+        if entry.response_body.is_none() && entry.status.unwrap_or(0) != 0 {
+            // Try to get response body for this request
+            if let Some(ref mgr) = state.browser {
+                if let Ok(session_id) = mgr.active_session_id() {
+                    match mgr.client
+                        .send_command(
+                            "Network.getResponseBody",
+                            Some(json!({ "requestId": &entry.request_id })),
+                            Some(&session_id),
+                        )
+                        .await
+                    {
+                        Ok(result) => {
+                            if let Some(body) = result.get("body").and_then(|v| v.as_str()) {
+                                entry.response_body = Some(body.to_string());
+                            }
+                        }
+                        Err(_) => {
+                            // Could not retrieve body (might be stream, binary, etc.)
+                            entry.response_body = Some("<<Response body not available>>".to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let entries: Vec<Value> = state.har_entries.drain(..).map(har_entry_to_json).collect();
     let request_count = entries.len();
     let browser = har_browser_metadata(state).await;
@@ -4831,6 +4871,19 @@ fn har_entry_to_json(e: HarEntry) -> Value {
         request["postData"] = json!({ "mimeType": post_content_type, "text": body });
     }
 
+    // Build response content with body if available
+    let mut content_obj = json!({
+        "size": e.response_body_size,
+        "mimeType": mime_type,
+    });
+    if let Some(ref body) = e.response_body {
+        if body != "<<Response body not available>>" {
+            content_obj["text"] = json!(body);
+            // Update size to reflect actual body length if available
+            content_obj["size"] = json!(body.len() as i64);
+        }
+    }
+
     json!({
         "startedDateTime": started_date_time,
         "time": total_time,
@@ -4841,10 +4894,7 @@ fn har_entry_to_json(e: HarEntry) -> Value {
             "httpVersion": e.http_version,
             "cookies": resp_cookies,
             "headers": resp_headers,
-            "content": {
-                "size": e.response_body_size,
-                "mimeType": mime_type,
-            },
+            "content": content_obj,
             "redirectURL": e.redirect_url,
             "headersSize": -1,
             "bodySize": e.response_body_size,
@@ -6263,6 +6313,7 @@ mod tests {
             response_body_size: 42,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_body: None,
         };
 
         let har = har_entry_to_json(entry);
@@ -6345,6 +6396,7 @@ mod tests {
             response_body_size: 0,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_body: None,
         };
         let har = har_entry_to_json(entry);
         assert_eq!(har["response"]["cookies"][0]["name"], "token");
@@ -6400,6 +6452,7 @@ mod tests {
             response_body_size: 128,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_body: None,
         });
 
         let result = handle_har_stop(&json!({ "action": "har_stop" }), &mut state)
@@ -6447,6 +6500,7 @@ mod tests {
             response_body_size: 64,
             cdp_timing: None,
             loading_finished_timestamp: None,
+            response_body: None,
         });
 
         let result = execute_command(
